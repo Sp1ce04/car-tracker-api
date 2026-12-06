@@ -1,7 +1,11 @@
 import subprocess
-from fastapi import FastAPI
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, HTTPException
 
-APP_VERSION = "0.1.0"
+from database import get_connection, init_db
+from schemas import CarCreate, FuelCreate, MaintenanceCreate
+
+APP_VERSION = "0.2.0"
 
 
 def get_git_commit() -> str:
@@ -15,12 +19,21 @@ def get_git_commit() -> str:
         return "unknown"
 
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    yield
+
+
 app = FastAPI(
     title="Car Tracker API",
     description="API для обліку авто, заправок, ТО та витрат у різних валютах (НБУ)",
     version=APP_VERSION,
+    lifespan=lifespan,
 )
 
+
+# --- Службові ендп ---
 
 @app.get("/health", tags=["Service"])
 def health_check():
@@ -29,7 +42,176 @@ def health_check():
 
 @app.get("/version", tags=["Service"])
 def get_version():
-    return {
-        "version": APP_VERSION,
-        "git_commit": get_git_commit(),
-    }
+    return {"version": APP_VERSION, "git_commit": get_git_commit()}
+
+
+# --- Автомобілі 5 ендп ---
+
+@app.post("/cars", status_code=201, tags=["Cars"])
+def create_car(car: CarCreate):
+    with get_connection() as conn:
+        cur = conn.execute(
+            "INSERT INTO cars (make, model, year, mileage) VALUES (?, ?, ?, ?)",
+            (car.make, car.model, car.year, car.mileage),
+        )
+        row = conn.execute("SELECT * FROM cars WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+
+@app.get("/cars", tags=["Cars"])
+def list_cars():
+    with get_connection() as conn:
+        rows = conn.execute("SELECT * FROM cars ORDER BY id").fetchall()
+        return [dict(r) for r in rows]
+
+
+@app.get("/cars/{car_id}", tags=["Cars"])
+def get_car(car_id: int):
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM cars WHERE id = ?", (car_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Car not found")
+        return dict(row)
+
+
+@app.put("/cars/{car_id}", tags=["Cars"])
+def update_car(car_id: int, car: CarCreate):
+    with get_connection() as conn:
+        cur = conn.execute(
+            "UPDATE cars SET make = ?, model = ?, year = ?, mileage = ? WHERE id = ?",
+            (car.make, car.model, car.year, car.mileage, car_id),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Car not found")
+        row = conn.execute("SELECT * FROM cars WHERE id = ?", (car_id,)).fetchone()
+        return dict(row)
+
+
+@app.delete("/cars/{car_id}", tags=["Cars"])
+def delete_car(car_id: int):
+    with get_connection() as conn:
+        cur = conn.execute("DELETE FROM cars WHERE id = ?", (car_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Car not found")
+        return {"deleted": True, "car_id": car_id}
+
+
+# --- Заправки 4 ендп ---
+
+@app.post("/cars/{car_id}/fuel", status_code=201, tags=["Fuel"])
+def add_fuel(car_id: int, fuel: FuelCreate):
+    total_cost = round(fuel.liters * fuel.price_per_liter, 2)
+    with get_connection() as conn:
+        car = conn.execute("SELECT id, mileage FROM cars WHERE id = ?", (car_id,)).fetchone()
+        if not car:
+            raise HTTPException(status_code=404, detail="Car not found")
+
+        cur = conn.execute(
+            """
+            INSERT INTO fuel_entries (car_id, liters, price_per_liter, total_cost, mileage, date)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (car_id, fuel.liters, fuel.price_per_liter, total_cost, fuel.mileage, fuel.entry_date),
+        )
+        # Автоматично оновлюємо пробіг авто, якщо в заправці він більший
+        if fuel.mileage > car["mileage"]:
+            conn.execute("UPDATE cars SET mileage = ? WHERE id = ?", (fuel.mileage, car_id))
+
+        row = conn.execute("SELECT * FROM fuel_entries WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+
+@app.get("/cars/{car_id}/fuel", tags=["Fuel"])
+def list_fuel(car_id: int):
+    with get_connection() as conn:
+        if not conn.execute("SELECT 1 FROM cars WHERE id = ?", (car_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Car not found")
+        rows = conn.execute(
+            "SELECT * FROM fuel_entries WHERE car_id = ? ORDER BY mileage DESC, id DESC",
+            (car_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+@app.put("/fuel/{fuel_id}", tags=["Fuel"])
+def update_fuel(fuel_id: int, fuel: FuelCreate):
+    total_cost = round(fuel.liters * fuel.price_per_liter, 2)
+    with get_connection() as conn:
+        cur = conn.execute(
+            """
+            UPDATE fuel_entries
+            SET liters = ?, price_per_liter = ?, total_cost = ?, mileage = ?, date = ?
+            WHERE id = ?
+            """,
+            (fuel.liters, fuel.price_per_liter, total_cost, fuel.mileage, fuel.entry_date, fuel_id),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Fuel entry not found")
+        row = conn.execute("SELECT * FROM fuel_entries WHERE id = ?", (fuel_id,)).fetchone()
+        return dict(row)
+
+
+@app.delete("/fuel/{fuel_id}", tags=["Fuel"])
+def delete_fuel(fuel_id: int):
+    with get_connection() as conn:
+        cur = conn.execute("DELETE FROM fuel_entries WHERE id = ?", (fuel_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Fuel entry not found")
+        return {"deleted": True, "fuel_id": fuel_id}
+
+
+# --- ТО та ремонти 3 ендп ---
+
+@app.post("/cars/{car_id}/maintenance", status_code=201, tags=["Maintenance"])
+def add_maintenance(car_id: int, rec: MaintenanceCreate):
+    with get_connection() as conn:
+        car = conn.execute("SELECT id, mileage FROM cars WHERE id = ?", (car_id,)).fetchone()
+        if not car:
+            raise HTTPException(status_code=404, detail="Car not found")
+
+        cur = conn.execute(
+            """
+            INSERT INTO maintenance_records (car_id, description, cost, mileage, next_due_mileage, date)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (car_id, rec.description, rec.cost, rec.mileage, rec.next_due_mileage, rec.record_date),
+        )
+        if rec.mileage > car["mileage"]:
+            conn.execute("UPDATE cars SET mileage = ? WHERE id = ?", (rec.mileage, car_id))
+
+        row = conn.execute("SELECT * FROM maintenance_records WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+
+@app.get("/cars/{car_id}/maintenance", tags=["Maintenance"])
+def list_maintenance(car_id: int):
+    with get_connection() as conn:
+        car = conn.execute("SELECT mileage FROM cars WHERE id = ?", (car_id,)).fetchone()
+        if not car:
+            raise HTTPException(status_code=404, detail="Car not found")
+
+        rows = conn.execute(
+            "SELECT * FROM maintenance_records WHERE car_id = ? ORDER BY mileage DESC, id DESC",
+            (car_id,),
+        ).fetchall()
+        result = []
+        for r in rows:
+            item = dict(r)
+            if item["next_due_mileage"] is not None:
+                remaining = item["next_due_mileage"] - car["mileage"]
+                item["km_until_due"] = remaining
+                item["status"] = "overdue" if remaining <= 0 else ("soon" if remaining <= 1000 else "ok")
+            else:
+                item["km_until_due"] = None
+                item["status"] = "no_reminder"
+            result.append(item)
+        return result
+
+
+@app.delete("/maintenance/{record_id}", tags=["Maintenance"])
+def delete_maintenance(record_id: int):
+    with get_connection() as conn:
+        cur = conn.execute("DELETE FROM maintenance_records WHERE id = ?", (record_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Maintenance record not found")
+        return {"deleted": True, "record_id": record_id}
