@@ -1,13 +1,17 @@
 import subprocess
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException
+from datetime import datetime, timezone
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+
+from security import get_key_owner, verify_api_key
 
 from database import get_connection, init_db
 from schemas import CarCreate, FuelCreate, MaintenanceCreate
 
 from nbu import get_nbu_rates
 
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 
 
 def get_git_commit() -> str:
@@ -34,6 +38,29 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    response = await call_next(request)
+    owner = get_key_owner(request.headers.get("X-API-Key"))
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    try:
+        with get_connection() as conn:
+            conn.execute(
+                "INSERT INTO request_logs (api_key_owner, method, path, status_code, timestamp) VALUES (?, ?, ?, ?, ?)",
+                (owner, request.method, request.url.path, response.status_code, ts),
+            )
+    except Exception:
+        pass
+    return response
+
 
 # --- Службові ендп ---
 
@@ -49,7 +76,7 @@ def get_version():
 
 # --- Автомобілі 5 ендп ---
 
-@app.post("/cars", status_code=201, tags=["Cars"])
+@app.post("/cars", status_code=201, tags=["Cars"], dependencies=[Depends(verify_api_key)])
 def create_car(car: CarCreate):
     with get_connection() as conn:
         cur = conn.execute(
@@ -60,14 +87,14 @@ def create_car(car: CarCreate):
         return dict(row)
 
 
-@app.get("/cars", tags=["Cars"])
+@app.get("/cars", tags=["Cars"], dependencies=[Depends(verify_api_key)])
 def list_cars():
     with get_connection() as conn:
         rows = conn.execute("SELECT * FROM cars ORDER BY id").fetchall()
         return [dict(r) for r in rows]
 
 
-@app.get("/cars/{car_id}", tags=["Cars"])
+@app.get("/cars/{car_id}", tags=["Cars"], dependencies=[Depends(verify_api_key)])
 def get_car(car_id: int):
     with get_connection() as conn:
         row = conn.execute("SELECT * FROM cars WHERE id = ?", (car_id,)).fetchone()
@@ -76,7 +103,7 @@ def get_car(car_id: int):
         return dict(row)
 
 
-@app.put("/cars/{car_id}", tags=["Cars"])
+@app.put("/cars/{car_id}", tags=["Cars"], dependencies=[Depends(verify_api_key)])
 def update_car(car_id: int, car: CarCreate):
     with get_connection() as conn:
         cur = conn.execute(
@@ -89,7 +116,7 @@ def update_car(car_id: int, car: CarCreate):
         return dict(row)
 
 
-@app.delete("/cars/{car_id}", tags=["Cars"])
+@app.delete("/cars/{car_id}", tags=["Cars"], dependencies=[Depends(verify_api_key)])
 def delete_car(car_id: int):
     with get_connection() as conn:
         cur = conn.execute("DELETE FROM cars WHERE id = ?", (car_id,))
@@ -100,7 +127,7 @@ def delete_car(car_id: int):
 
 # --- Заправки 4 ендп ---
 
-@app.post("/cars/{car_id}/fuel", status_code=201, tags=["Fuel"])
+@app.post("/cars/{car_id}/fuel", status_code=201, tags=["Fuel"], dependencies=[Depends(verify_api_key)])
 def add_fuel(car_id: int, fuel: FuelCreate):
     total_cost = round(fuel.liters * fuel.price_per_liter, 2)
     with get_connection() as conn:
@@ -123,7 +150,7 @@ def add_fuel(car_id: int, fuel: FuelCreate):
         return dict(row)
 
 
-@app.get("/cars/{car_id}/fuel", tags=["Fuel"])
+@app.get("/cars/{car_id}/fuel", tags=["Fuel"], dependencies=[Depends(verify_api_key)])
 def list_fuel(car_id: int):
     with get_connection() as conn:
         if not conn.execute("SELECT 1 FROM cars WHERE id = ?", (car_id,)).fetchone():
@@ -135,7 +162,7 @@ def list_fuel(car_id: int):
         return [dict(r) for r in rows]
 
 
-@app.put("/fuel/{fuel_id}", tags=["Fuel"])
+@app.put("/fuel/{fuel_id}", tags=["Fuel"], dependencies=[Depends(verify_api_key)])
 def update_fuel(fuel_id: int, fuel: FuelCreate):
     total_cost = round(fuel.liters * fuel.price_per_liter, 2)
     with get_connection() as conn:
@@ -153,7 +180,7 @@ def update_fuel(fuel_id: int, fuel: FuelCreate):
         return dict(row)
 
 
-@app.delete("/fuel/{fuel_id}", tags=["Fuel"])
+@app.delete("/fuel/{fuel_id}", tags=["Fuel"], dependencies=[Depends(verify_api_key)])
 def delete_fuel(fuel_id: int):
     with get_connection() as conn:
         cur = conn.execute("DELETE FROM fuel_entries WHERE id = ?", (fuel_id,))
@@ -164,7 +191,7 @@ def delete_fuel(fuel_id: int):
 
 # --- ТО та ремонти 3 ендп ---
 
-@app.post("/cars/{car_id}/maintenance", status_code=201, tags=["Maintenance"])
+@app.post("/cars/{car_id}/maintenance", status_code=201, tags=["Maintenance"], dependencies=[Depends(verify_api_key)])
 def add_maintenance(car_id: int, rec: MaintenanceCreate):
     with get_connection() as conn:
         car = conn.execute("SELECT id, mileage FROM cars WHERE id = ?", (car_id,)).fetchone()
@@ -185,7 +212,7 @@ def add_maintenance(car_id: int, rec: MaintenanceCreate):
         return dict(row)
 
 
-@app.get("/cars/{car_id}/maintenance", tags=["Maintenance"])
+@app.get("/cars/{car_id}/maintenance", tags=["Maintenance"], dependencies=[Depends(verify_api_key)])
 def list_maintenance(car_id: int):
     with get_connection() as conn:
         car = conn.execute("SELECT mileage FROM cars WHERE id = ?", (car_id,)).fetchone()
@@ -210,7 +237,7 @@ def list_maintenance(car_id: int):
         return result
 
 
-@app.delete("/maintenance/{record_id}", tags=["Maintenance"])
+@app.delete("/maintenance/{record_id}", tags=["Maintenance"], dependencies=[Depends(verify_api_key)])
 def delete_maintenance(record_id: int):
     with get_connection() as conn:
         cur = conn.execute("DELETE FROM maintenance_records WHERE id = ?", (record_id,))
@@ -220,7 +247,7 @@ def delete_maintenance(record_id: int):
 
 # --- Аналітика та курси НБУ 2 ендп ---
 
-@app.get("/rates", tags=["Analytics"])
+@app.get("/rates", tags=["Analytics"], dependencies=[Depends(verify_api_key)])
 def nbu_rates():
     try:
         return get_nbu_rates()
@@ -228,7 +255,7 @@ def nbu_rates():
         raise HTTPException(status_code=503, detail=f"NBU API unavailable: {e}")
 
 
-@app.get("/cars/{car_id}/stats", tags=["Analytics"])
+@app.get("/cars/{car_id}/stats", tags=["Analytics"], dependencies=[Depends(verify_api_key)])
 def car_stats(car_id: int):
     with get_connection() as conn:
         car = conn.execute("SELECT * FROM cars WHERE id = ?", (car_id,)).fetchone()
@@ -290,3 +317,13 @@ def car_stats(car_id: int):
             "rates_source": rates_info["source"],
         },
     }
+
+# --- Перегляд логів ендп ---
+
+@app.get("/logs", tags=["Service"], dependencies=[Depends(verify_api_key)])
+def get_logs(limit: int = 20):
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM request_logs ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]

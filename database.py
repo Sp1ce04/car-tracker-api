@@ -43,5 +43,14 @@ def init_db() -> None:
                 date TEXT NOT NULL,
                 FOREIGN KEY (car_id) REFERENCES cars(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS request_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                api_key_owner TEXT NOT NULL,
+                method TEXT NOT NULL,
+                path TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                timestamp TEXT NOT NULL
+            );
             """
         )
