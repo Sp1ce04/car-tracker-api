@@ -5,7 +5,9 @@ from fastapi import FastAPI, HTTPException
 from database import get_connection, init_db
 from schemas import CarCreate, FuelCreate, MaintenanceCreate
 
-APP_VERSION = "0.2.0"
+from nbu import get_nbu_rates
+
+APP_VERSION = "0.3.0"
 
 
 def get_git_commit() -> str:
@@ -215,3 +217,76 @@ def delete_maintenance(record_id: int):
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Maintenance record not found")
         return {"deleted": True, "record_id": record_id}
+
+# --- Аналітика та курси НБУ 2 ендп ---
+
+@app.get("/rates", tags=["Analytics"])
+def nbu_rates():
+    try:
+        return get_nbu_rates()
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"NBU API unavailable: {e}")
+
+
+@app.get("/cars/{car_id}/stats", tags=["Analytics"])
+def car_stats(car_id: int):
+    with get_connection() as conn:
+        car = conn.execute("SELECT * FROM cars WHERE id = ?", (car_id,)).fetchone()
+        if not car:
+            raise HTTPException(status_code=404, detail="Car not found")
+
+        fuel_rows = conn.execute(
+            "SELECT liters, total_cost, mileage FROM fuel_entries WHERE car_id = ? ORDER BY mileage ASC, id ASC",
+            (car_id,),
+        ).fetchall()
+        maint_row = conn.execute(
+            "SELECT COALESCE(SUM(cost), 0) AS total_maint, COUNT(*) AS maint_count FROM maintenance_records WHERE car_id = ?",
+            (car_id,),
+        ).fetchone()
+
+    total_liters = round(sum(r["liters"] for r in fuel_rows), 2)
+    total_fuel_uah = round(sum(r["total_cost"] for r in fuel_rows), 2)
+    total_maint_uah = round(maint_row["total_maint"], 2)
+    total_uah = round(total_fuel_uah + total_maint_uah, 2)
+
+    # Середня витрата л/100 км рахується, якщо є щонайменше 2 заправки з різним пробігом
+    avg_consumption = None
+    distance_km = 0
+    if len(fuel_rows) >= 2:
+        distance_km = fuel_rows[-1]["mileage"] - fuel_rows[0]["mileage"]
+        if distance_km > 0:
+            # Беремо пальне, витрачене після першої заправки
+            liters_between = sum(r["liters"] for r in fuel_rows[1:])
+            avg_consumption = round((liters_between / distance_km) * 100, 2)
+
+    # Конвертація в дол/євр через НБУ, НБУ впаде статистика в грн працюватиме
+    rates_info = None
+    total_usd = None
+    total_eur = None
+    try:
+        rates_info = get_nbu_rates()
+        usd_rate = rates_info["rates"]["USD"]
+        eur_rate = rates_info["rates"]["EUR"]
+        total_usd = round(total_uah / usd_rate, 2)
+        total_eur = round(total_uah / eur_rate, 2)
+    except Exception:
+        rates_info = {"source": "unavailable", "rates": None}
+
+    return {
+        "car": f"{car['make']} {car['model']} ({car['year']})",
+        "fuel_entries_count": len(fuel_rows),
+        "maintenance_count": maint_row["maint_count"],
+        "total_liters": total_liters,
+        "distance_tracked_km": distance_km,
+        "avg_consumption_l_per_100km": avg_consumption,
+        "costs_uah": {
+            "fuel": total_fuel_uah,
+            "maintenance": total_maint_uah,
+            "total": total_uah,
+        },
+        "total_converted": {
+            "usd": total_usd,
+            "eur": total_eur,
+            "rates_source": rates_info["source"],
+        },
+    }
