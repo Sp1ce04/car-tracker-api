@@ -11,7 +11,7 @@ from schemas import CarCreate, FuelCreate, MaintenanceCreate
 
 from nbu import get_nbu_rates
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "1.0.0"
 
 
 def get_git_commit() -> str:
